@@ -1,0 +1,312 @@
+"""The package without its model, and with it when the file is there."""
+
+import hashlib
+import io
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from photo_upright import (
+    MODEL_BYTES,
+    MODEL_SHA256,
+    MODEL_URL,
+    OrientPrediction,
+    _model,
+    auto_orient,
+    default_model_path,
+    download_model,
+    smooth_roll,
+)
+from photo_upright._predict import IMAGE_SIZE, model_input, pool_views
+
+
+def _sky_ground_positive(h: int = 160, w: int = 240) -> np.ndarray:
+    """Synthetic positive image whose top half is bright blue sky and bottom half is dark textured ground."""
+    rng = np.random.default_rng(7)
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[: h // 2] = (170, 205, 245)
+    img[h // 2 :] = (45, 70, 35)
+    noise = rng.integers(-12, 13, size=img.shape, dtype=np.int16)
+    return np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+
+def _mock_gravity_runner(batch: np.ndarray) -> np.ndarray:
+    """Deterministic 4-class oracle on foveated `(6, 224, 224)` views: locates the active
+    non-zero letterbox region in periphery channels `0..2` and scores which side is brightest:
+    bright top -> class 0 (upright), bright right -> class 1 (needs 1 CCW turn),
+    bright bottom -> class 2 (needs 2 CCW turns), bright left -> class 3 (needs 3 CCW turns)."""
+    logits = np.zeros((batch.shape[0], 4), dtype=np.float32)
+    for i, view in enumerate(batch):
+        periph = view[:3]
+        mask = np.any(np.abs(periph) > 1e-5, axis=0)
+        ys = np.where(mask.any(axis=1))[0]
+        xs = np.where(mask.any(axis=0))[0]
+        sub = periph[:, ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1] if (len(ys) and len(xs)) else periph
+        lum = sub.mean(axis=0)
+        h, w = lum.shape
+        scores = np.array(
+            [
+                lum[: max(1, h // 3), :].mean(),  # top bright -> upright (0 turns needed)
+                lum[:, w - max(1, w // 3) :].mean(),  # right bright -> rotated 90 CW, needs 1 CCW turn
+                lum[h - max(1, h // 3) :, :].mean(),  # bottom bright -> upside down, needs 2 CCW turns
+                lum[:, : max(1, w // 3)].mean(),  # left bright -> rotated 90 CCW, needs 3 CCW turns
+            ],
+            dtype=np.float32,
+        )
+        logits[i] = scores * 6.0
+    return logits
+
+
+@pytest.mark.parametrize("true_turns", [0, 1, 2, 3])
+@pytest.mark.parametrize("size", [(160, 240), (120, 320)])
+def test_the_answer_is_equivariant_across_rotations_and_panoramas(true_turns: int, size: tuple[int, int]) -> None:
+    upright = _sky_ground_positive(*size)
+    rotated = np.rot90(upright, k=-true_turns) if true_turns else upright
+    pred = auto_orient(rotated, run_logits=_mock_gravity_runner)
+    assert pred.turns_ccw == true_turns
+    assert pred.confidence >= 0.80
+    assert pred.margin >= 0.50
+
+
+def test_it_abstains_on_uniform_and_ambiguous_inputs() -> None:
+    flat = np.full((128, 128, 3), 120, dtype=np.uint8)
+    called = False
+
+    def runner(_b: np.ndarray) -> np.ndarray:
+        nonlocal called
+        called = True
+        return np.zeros((4, 4), dtype=np.float32)
+
+    blank = auto_orient(flat, run_logits=runner)
+    assert blank.turns_ccw == 0 and blank.unsure
+    assert not called  # short-circuited before ONNX inference
+
+    # Non-uniform input whose logits have near-tied top-2 classes abstains via the margin gate.
+    textured = _sky_ground_positive()
+    ambiguous = lambda b: np.tile(np.array([[2.0, 1.9, 0.0, 0.0]], dtype=np.float32), (b.shape[0], 1))  # noqa: E731
+    doubtful = auto_orient(textured, run_logits=ambiguous)
+    assert doubtful.turns_ccw == 0 and doubtful.unsure
+
+    confident = auto_orient(textured, run_logits=_mock_gravity_runner)
+    assert confident.turns_ccw == 0 and not confident.unsure
+
+
+def test_letterbox_preserves_extreme_top_and_bottom_bands_on_portrait_frames() -> None:
+    # Sky only in top 12% and dark ground only in bottom 12% of a 2:3 portrait frame; center 76% is uniform gray.
+    # Center-cropping to 1:1 would erase both bands; aspect-preserving 6-channel foveated canvas keeps both in ch 0..2.
+    img = np.full((300, 200, 3), 128, dtype=np.uint8)
+    img[:36] = (235, 245, 255)
+    img[-36:] = (15, 20, 15)
+    prepared = model_input(img)
+    assert prepared is not None
+    canvas, std = prepared
+    assert canvas.shape == (IMAGE_SIZE, IMAGE_SIZE, 6) and std > 0.05
+    pred = auto_orient(img, run_logits=_mock_gravity_runner)
+    assert pred.turns_ccw == 0 and pred.confidence >= 0.70 and pred.disagreement < 0.05
+
+
+def test_view_disagreement_gate_abstains_when_views_contradict() -> None:
+    # Two views scream u=0 (`r=0->j=0`, `r=2->j=2`) with huge logits while two scream u=2 (`r=1->j=1`, `r=3->j=3`),
+    # nudged slightly toward u=1/0 so naive argmax would pick a winner, but high JSD disagreement forces abstention.
+    contradictory = lambda _b: np.array(  # noqa: E731
+        [
+            [8.0, 2.0, -5.0, -5.0],  # r=0 votes u=0
+            [-5.0, 8.0, -5.0, 1.0],  # r=1 (`j=1 -> u=2`) votes u=2
+            [-4.0, -5.0, 8.0, 1.5],  # r=2 (`j=2 -> u=0`) votes u=0
+            [-5.0, 1.0, -5.0, 7.5],  # r=3 (`j=3 -> u=2`) votes u=2
+        ],
+        dtype=np.float32,
+    )
+    pred = auto_orient(_sky_ground_positive(), run_logits=contradictory)
+    assert pred.disagreement > 0.36
+    assert pred.turns_ccw == 0
+
+
+def test_log_pool_suppresses_single_hallucinating_view() -> None:
+    # Views r=0,1,2 agree strongly on u=1, while view r=3 hallucinates u=3 (`j = (3 - 3) % 4 = 0`).
+    logits = np.array(
+        [
+            [0.0, 4.0, 0.0, 0.0],  # r=0 -> j=1 -> u=1
+            [4.0, 0.0, 0.0, 0.0],  # r=1 -> j=0 -> u=1
+            [0.0, 0.0, 0.0, 4.0],  # r=2 -> j=3 -> u=1
+            [5.0, -3.0, 0.0, 0.0],  # r=3 -> j=0 -> u=3 (outlier view; penalized in log space at j=1 -> u=0, j=2 -> u=1)
+        ],
+        dtype=np.float32,
+    )
+    probs = pool_views(logits)[0]
+    assert int(probs.argmax()) == 1 and float(probs[1]) > 0.80
+
+
+def test_smooth_roll_rescues_borderline_strip_frame_without_clobbering_portrait() -> None:
+    # Five confident upside-down frames (`u=2` on base_rot=0, plus one already rotated `base_rot=2, u=0`),
+    # one borderline upside-down frame (`p[2]=0.56`, below 0.60 gate), and one clear portrait shot (`u=1, p[1]=0.86`).
+    confident_ud = OrientPrediction(2, 0.88, 0.82, (0.04, 0.04, 0.88, 0.04), 0.01)
+    already_fixed = OrientPrediction(0, 0.87, 0.81, (0.87, 0.05, 0.04, 0.04), 0.01)
+    borderline_ud = OrientPrediction(0, 0.56, 0.34, (0.22, 0.11, 0.56, 0.11), 0.02)
+    lone_portrait = OrientPrediction(1, 0.86, 0.79, (0.04, 0.86, 0.07, 0.03), 0.01)
+    blank_leader = OrientPrediction(0, 0.25, 0.0, (0.25, 0.25, 0.25, 0.25), 0.0)
+
+    preds = [confident_ud, confident_ud, confident_ud, confident_ud, already_fixed, borderline_ud, lone_portrait, blank_leader]
+    base_rots = [0, 0, 0, 0, 2, 0, 0, 0]
+    pooled = smooth_roll(preds, rotations=base_rots)
+
+    assert pooled[5].turns_ccw == 2 and pooled[5].confidence >= 0.60  # rescued!
+    assert pooled[6].turns_ccw == 1  # lone portrait preserved!
+    assert pooled[7].turns_ccw == 0 and pooled[7].margin == 0.0  # blank leader stays abstained!
+
+
+def test_sticky_hmm_handles_mixed_upright_and_upside_down_strips_on_one_roll() -> None:
+    # Strip 1-2 (frames 0..11) scanned right-way-up (`u=0`), Strip 3 (frames 12..17) inserted upside-down (`u=2`)
+    # with frame 15 borderline (`p[2]=0.55`). Bag-of-frames would lean toward `u=0` (12 vs 5); Sticky-HMM locks Strip 3 to `u=2`.
+    up_ok = OrientPrediction(0, 0.90, 0.85, (0.90, 0.04, 0.02, 0.04), 0.01)
+    ud_ok = OrientPrediction(2, 0.90, 0.85, (0.02, 0.04, 0.90, 0.04), 0.01)
+    ud_borderline = OrientPrediction(0, 0.55, 0.30, (0.25, 0.10, 0.55, 0.10), 0.02)
+
+    roll = [up_ok] * 12 + [ud_ok, ud_ok, ud_ok, ud_borderline, ud_ok, ud_ok]
+    pooled = smooth_roll(roll)
+    assert all(p.turns_ccw == 0 for p in pooled[:12])
+    assert pooled[15].turns_ccw == 2 and pooled[15].confidence >= 0.60
+
+
+def test_a_pillow_image_and_its_pixels_get_the_same_answer() -> None:
+    pixels = np.rot90(_sky_ground_positive(), k=-1).copy()
+    expected = auto_orient(pixels, run_logits=_mock_gravity_runner)
+    assert expected.turns_ccw == 1
+    assert auto_orient(Image.fromarray(pixels), run_logits=_mock_gravity_runner) == expected
+    gray = Image.fromarray(pixels).convert("L")
+    assert auto_orient(gray, run_logits=_mock_gravity_runner).turns_ccw == 1
+
+
+@pytest.mark.parametrize("wrong", [np.zeros((9, 9, 3), np.float32), np.zeros((9, 9), np.uint8), np.zeros((9, 9, 4), np.uint8)])
+def test_other_arrays_are_refused(wrong: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="uint8"):
+        auto_orient(wrong, run_logits=_mock_gravity_runner)
+
+
+def test_a_tiny_picture_is_unsure() -> None:
+    assert auto_orient(np.zeros((7, 90, 3), np.uint8), run_logits=_mock_gravity_runner).unsure
+
+
+def test_smooth_roll_compares_only_frames_with_the_same_mirrors() -> None:
+    sure = OrientPrediction(2, 0.90, 0.85, (0.02, 0.04, 0.90, 0.04), 0.01)
+    nearly = OrientPrediction(0, 0.55, 0.30, (0.25, 0.10, 0.55, 0.10), 0.02, unsure=True)
+    roll = [sure] * 5 + [nearly]
+    assert smooth_roll(roll)[5].turns_ccw == 2
+    assert smooth_roll(roll, mirrors=[(False, False)] * 5 + [(True, False)])[5].unsure
+    assert smooth_roll(roll[3:]) == roll[3:]  # too few to compare
+
+
+def test_smooth_roll_takes_any_iterable_and_one_turn_and_mirror_a_frame() -> None:
+    roll = [OrientPrediction(2, 0.90, 0.85, (0.02, 0.04, 0.90, 0.04), 0.01)] * 5
+    assert smooth_roll(p for p in roll) == smooth_roll(roll)
+    with pytest.raises(ValueError, match="4 rotations for 5"):
+        smooth_roll(roll, rotations=[0] * 4)
+    with pytest.raises(ValueError, match="6 mirrors for 5"):
+        smooth_roll(roll, mirrors=[(False, False)] * 6)
+
+
+def test_a_missing_model_names_the_way_to_get_it(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError, match="download_model"):
+        auto_orient(_sky_ground_positive(), model=tmp_path / "none.onnx")
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Serves `data` in place of the release; `asked` holds each address."""
+    state = type("Server", (), {"data": b"the model" * 100_000, "asked": []})()
+
+    def urlopen(url, timeout):
+        state.asked.append(url)
+        return io.BytesIO(state.data)
+
+    monkeypatch.setattr(_model.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(_model, "MODEL_SHA256", hashlib.sha256(state.data).hexdigest())
+    return state
+
+
+def test_the_download_is_checked_and_done_once(tmp_path, server) -> None:
+    path = tmp_path / "deep" / "model.onnx"
+    seen: list[int] = []
+    assert download_model(path, lambda done, _total: seen.append(done)) == path
+    assert path.read_bytes() == server.data and seen[-1] == len(server.data)
+    assert [p.name for p in path.parent.iterdir()] == ["model.onnx"]
+    download_model(path)
+    assert server.asked == [MODEL_URL]
+
+
+def test_downloads_at_the_same_time_do_not_disturb_each_other(tmp_path, server, monkeypatch) -> None:
+    together = threading.Barrier(4)
+    urlopen = _model.urllib.request.urlopen
+
+    def slow_start(url, timeout):
+        together.wait(5)
+        return urlopen(url, timeout)
+
+    monkeypatch.setattr(_model.urllib.request, "urlopen", slow_start)
+    with ThreadPoolExecutor(4) as pool:
+        paths = list(pool.map(lambda _i: download_model(tmp_path / "model.onnx"), range(4)))
+    assert {p.read_bytes() for p in paths} == {server.data}
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_a_download_that_finishes_second_keeps_the_first_one(tmp_path, server, monkeypatch) -> None:
+    """Windows refuses to replace a file while another download puts it there."""
+    path = tmp_path / "model.onnx"
+    refusals = []
+
+    def replace(_part, target):
+        refusals.append(target)
+        if len(refusals) == 3:
+            path.write_bytes(server.data)
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(_model.os, "replace", replace)
+    assert download_model(path) == path
+    assert len(refusals) == 3 and [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_a_folder_that_refuses_the_model_is_an_error(tmp_path, server, monkeypatch) -> None:
+    def replace(_part, _target):
+        raise PermissionError("read only")
+
+    monkeypatch.setattr(_model.os, "replace", replace)
+    monkeypatch.setattr(_model.time, "sleep", lambda _s: None)
+    with pytest.raises(PermissionError, match="read only"):
+        download_model(tmp_path / "model.onnx")
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_damaged_download_leaves_nothing_behind(tmp_path, server) -> None:
+    server.data = b"cut short"
+    with pytest.raises(OSError, match="checksum"):
+        download_model(tmp_path / "model.onnx")
+    assert not list(tmp_path.iterdir())
+
+
+needs_model = pytest.mark.skipif(not default_model_path().is_file(), reason="download_model() has not been run")
+
+
+@needs_model
+def test_the_released_model_runs() -> None:
+    data = default_model_path().read_bytes()
+    assert len(data) == MODEL_BYTES and hashlib.sha256(data).hexdigest() == MODEL_SHA256
+    # The mean of the training pictures: flat, so the model is not asked.
+    assert auto_orient(np.full((IMAGE_SIZE, IMAGE_SIZE, 3), 128, dtype=np.uint8)).unsure
+    pred = auto_orient(_sky_ground_positive())
+    assert pred.turns_ccw in (0, 1, 2, 3) and 0.0 <= pred.confidence <= 1.0
+
+
+@needs_model
+def test_several_threads_share_the_model() -> None:
+    picture = _sky_ground_positive()
+    alone = auto_orient(picture)
+    got: list[OrientPrediction] = []
+    threads = [threading.Thread(target=lambda: got.append(auto_orient(picture))) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert got == [alone] * 6
