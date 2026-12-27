@@ -4,7 +4,7 @@ Tells which way up a scanned film photo goes.
 
 ## Why it exists
 
-A digital camera records which way it was held. Film does not. A picture taken with the camera on its side comes out of the scanner on its side, and a strip that went in from the wrong end comes out upside down. Nothing in the scan says so, and someone has to turn the frames by hand, roll after roll.
+A digital camera records which way it was held. Film does not. A picture taken with a film camera on its side comes out of the scanner on its side, and a strip that went in from the wrong end comes out upside down. Nothing in the scan says so, and someone has to turn the frames by hand, roll after roll.
 
 `photo-upright` looks at the picture itself and tells how many quarter turns it needs. When it cannot tell, it says so and leaves that frame to you.
 
