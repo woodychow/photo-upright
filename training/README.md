@@ -1,8 +1,8 @@
 # Training
 
-Training code for the model of [photo-upright](../README.md). The model itself is in [this release](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha), with the author and licence of each training photo. It predicts how many 90° counter-clockwise turns $u \in \{0, 1, 2, 3\}$ a cropped positive image needs in its current display geometry to stand upright.
+Training code for the two models of [photo-upright](../README.md). The models themselves are in their releases, [lite](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha) and [full](https://github.com/woodychow/photo-upright/releases/tag/model-full-v0.1.0-alpha), with the author and licence of each training photo. A model predicts how many 90° counter-clockwise turns $u \in \{0, 1, 2, 3\}$ a cropped positive image needs in its current display geometry to stand upright.
 
-`prepare_orient_corpus.py` collects the photos and `train_orient_model.py` trains, calibrates and exports the model. The training images and the teacher weights are not included.
+`prepare_orient_corpus.py` collects the photos, `train_orient_model.py` trains, calibrates and exports the lite model, and `train_full_model.py` does the same for the full one. This page describes the lite model, and [the full model](#the-full-model) has its own section. The training images and the teacher weights are not included.
 
 ---
 
@@ -22,7 +22,7 @@ uv run --with torch --with timm --with onnx --with onnxscript \
     --out <new_model.onnx>
 ```
 
-The released model is `v9`. It comes from five runs. Each run after the first adds photos of a kind that the model got wrong, and trains the previous run a little further:
+The released lite model is `v9`. It comes from five runs. Each run after the first adds photos of a kind that the model got wrong, and trains the previous run a little further:
 
 | Run | Added photos | Settings |
 |---|---|---|
@@ -40,7 +40,7 @@ The targets changed after `v6`: photos of lettering and of people lying down no 
 *   **Hardware**: Uses Apple Silicon `mps`, NVIDIA `cuda`, or `cpu` automatically, or what `--device` says.
 *   **Stopping and resuming**: both scripts carry on where they stopped when started again with the same arguments. Training saves a checkpoint after each segment (10 unless `--segments` says otherwise) in `<folder>/runs/<run>`.
 *   **`--out` has no default**, so a run never overwrites the model in use. Release a new one only after comparing the two on photos neither has seen.
-*   **A new release**: publish the file under a new name, then set its version, URL, size and SHA-256 in `python/photo_upright/_model.py`. Run `download_model()` and the tests, and release the package under a new version.
+*   **A new release**: publish the file under a new name, then set its version, name, size, SHA-256 and temperature in `MODELS` in `python/photo_upright/_model.py`. A new export has its temperature in its weights already, so set 1 there, also when you only want to compare it. Run `download_model()` and the tests, and release the package under a new version.
 
 ---
 
@@ -154,6 +154,25 @@ A run shows each photo three times (`--passes`) under AdamW, with a 3% warmup an
 
 `--start-from <run>` trains a finished run further, with `--lr-scale 0.3` or so. The finished run is measured first and stays the best one until a segment beats it.
 
+### The full model
+
+`train_full_model.py` trains it on the same input, with the same augmentation and the same way of choosing the segment. What differs:
+
+* **Photos**: the ones of the lite model and `130,773` more everyday photos from Open Images, at most 8 per photographer. Photos by people in the validation set are left out, and so are new ones whose label `v9` and the orientation teacher both contradict in the same way. That makes `246,102` training photos.
+* **Network**: DINOv2 ViT-Small (`vit_small_patch14_dinov2.lvd142m`) on channels `0..2` only, resized to `224×224`. The first 4 of its 12 blocks stay fixed, and each earlier block learns `0.75` times as fast as the next. Its `16×16` patches are projected to 96 channels and pooled to a `4×4` average and a `2×2` maximum. Together with the class token and the mean patch they go through one `Linear(256)`, for the picture and its mirror image as in the lite model.
+* **Targets**: the recorded rotation, without the teacher.
+* **Turns**: two of the four turns of each photo at a time, picked at random. The loss is the same without its DINOv2 part.
+
+```bash
+uv run --with torch --with timm --with onnx --with onnxscript \
+    python $ORIENT/train_full_model.py \
+    --work-dir <folder> --run v10 --passes 2 --segments 10 --seed 47 \
+    --repeat-hard 2 --fonts <folder with fonts> --shipped <v9.onnx> \
+    --out <new_model.onnx>
+```
+
+It took about 4 hours on an M4 Pro.
+
 ---
 
 ## 5. Calibration, Export, and Runtime Inference
@@ -161,6 +180,7 @@ A run shows each photo three times (`--passes`) under AdamW, with a 3% warmup an
 1. **Choosing the segment**: after each segment, the validation photos are turned into synthetic negatives and converted by NegPy in three conditions: color, dark grainy B&W, and a tight color crop. The segment with the fewest wrong turns at the shipped model's coverage wins (one that cannot reach that coverage does not count), using the gates in `_predict.py`. Plain accuracy is not used, because it kept rising in earlier runs while wrong turns rose too.
    Photos where the teacher and the shipped model both contradict the label in the same way are left out as mislabeled. This applies only to everyday photos: on lettering and on people lying down, both tend to make the same mistake.
 2. **Temperature**: `calibrate` finds two limits in $\tau \in [0.2, 6.0]$. At the cautious limit, the model turns as many frames as the shipped model in each condition. At the bold limit, it makes no more wrong turns than the shipped model in any condition. It uses the geometric mean of the two. The final `Linear(208, 4)` weights and bias are divided by $\tau$ before export.
+   Both released models were made bolder afterwards: since 0.2.0 the package divides their answers by the `temperature` in `MODELS`. That is the lowest value with at most 0.5% wrong turns on the validation photos, after the doubtful ones were checked by eye.
    The validation photos have now been used for both choices, so quote accuracy from other photos.
 3. **Graph fusion and FP16 storage**: `_export_fp16_fused_onnx` exports opset 17, runs ONNX Runtime `ORT_ENABLE_BASIC` to fold `Conv + BatchNorm`, and converts float32 initializers with `>= 256` elements to `float16` + `Cast(to=FLOAT)` (~9.8 MB on disk; ONNX Runtime constant-folds the casts back to native FP32 SIMD tensors at session startup).
 4. **Runtime gates and roll smoothing (`python/photo_upright`)**:

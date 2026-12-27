@@ -22,5 +22,5 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv run --no-project --with . --with pytest --with ruff ruff check python training
-      - run: uv run --no-project --with . python -c "import photo_upright; photo_upright.download_model()"
+      - run: uv run --no-project --with . python -c "import photo_upright; [photo_upright.download_model(m) for m in photo_upright.MODELS]"
       - run: uv run --no-project --with . --with pytest pytest

@@ -10,37 +10,41 @@ import numpy as np
 import onnxruntime
 from PIL import Image
 
-from photo_upright import auto_orient, download_model
+from photo_upright import MODELS, auto_orient, download_model
 
 SIZES = [(1024, 683), (4000, 3000), (6000, 4000), (9504, 6336)]
 RUNS = 30
 SIDE_BY_SIDE = 4
 
 
-def seconds(picture: Image.Image) -> float:
+def seconds(picture: Image.Image, model: str) -> float:
     start = time.perf_counter()
-    auto_orient(picture)
+    auto_orient(picture, model=model)
     return time.perf_counter() - start
 
 
 def main() -> None:
-    download_model()
     rng = np.random.default_rng(0)
     small = Image.fromarray(rng.integers(0, 256, (72, 108, 3), dtype=np.uint8))
     pictures = [small.resize(size, Image.Resampling.BICUBIC) for size in SIZES]
 
     print(f"{platform.platform()}, {os.cpu_count()} cores, Python {platform.python_version()}, ONNX Runtime {onnxruntime.__version__}")
-    print(f"First photo, with loading the model: {seconds(pictures[0]) * 1000:.0f} ms")
-    for picture in pictures:
-        times = [seconds(picture) * 1000 for _ in range(RUNS)]
-        megapixels = picture.width * picture.height / 1e6
-        print(f"{picture.width} x {picture.height} ({megapixels:.1f} MP): {statistics.median(times):.0f} ms, fastest {min(times):.0f} ms")
+    for model in MODELS:
+        download_model(model)
+        print(f"\nThe {model} model\nFirst photo, with loading the model: {seconds(pictures[0], model) * 1000:.0f} ms")
+        for picture in pictures:
+            times = [seconds(picture, model) * 1000 for _ in range(RUNS)]
+            megapixels = picture.width * picture.height / 1e6
+            print(
+                f"{picture.width} x {picture.height} ({megapixels:.1f} MP): {statistics.median(times):.0f} ms, fastest {min(times):.0f} ms"
+            )
 
-    count = RUNS * SIDE_BY_SIDE
-    with ThreadPoolExecutor(SIDE_BY_SIDE) as pool:
-        start = time.perf_counter()
-        list(pool.map(auto_orient, [pictures[0]] * count))
-        print(f"{SIDE_BY_SIDE} side by side, {SIZES[0][0]} x {SIZES[0][1]}: {count / (time.perf_counter() - start):.0f} photos a second")
+        count = RUNS * SIDE_BY_SIDE
+        with ThreadPoolExecutor(SIDE_BY_SIDE) as pool:
+            start = time.perf_counter()
+            list(pool.map(lambda _i: auto_orient(pictures[0], model=model), range(count)))
+            rate = count / (time.perf_counter() - start)
+        print(f"{SIDE_BY_SIDE} side by side, {SIZES[0][0]} x {SIZES[0][1]}: {rate:.0f} photos a second")
 
 
 if __name__ == "__main__":

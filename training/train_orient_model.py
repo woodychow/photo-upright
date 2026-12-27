@@ -43,6 +43,7 @@ from negpy.features.geometry import orient
 from negpy.features.geometry.models import GeometryConfig
 from negpy.features.process.models import ProcessMode
 from photo_upright import _predict as inference
+from photo_upright._model import MODELS
 from orient_lettering import SCRIPTS, Lettering, plain_background
 
 
@@ -505,6 +506,8 @@ def train_and_export(args: argparse.Namespace) -> None:
             out = list(pool.map(lambda i: shipped_session.run(None, {"pixel_values": views_of(i)})[0], range(len(val_views))))
         np.save(shipped_cache, np.stack(out).reshape(n_photos, len(VAL_CONDITIONS), 4, 4))
     shipped_logits = np.load(shipped_cache)
+    if str(args.shipped) == orient.orient_model_path():
+        shipped_logits = shipped_logits / MODELS["lite"].temperature  # as the package reads that file
     check_decide_matches_package(shipped_logits[:200].reshape(-1, 4, 4))
 
     # A label that both the teacher and the shipped model contradict in the same way is most likely wrong.

@@ -16,7 +16,7 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple, Union
 import numpy as np
 from PIL import Image
 
-from photo_upright._model import run_model
+from photo_upright._model import find_model, run_model
 
 IMAGE_SIZE = 288
 FOVEA_FRACTION = 0.72
@@ -43,15 +43,17 @@ class OrientPrediction(NamedTuple):
 def auto_orient(
     picture: Union[Image.Image, np.ndarray],
     *,
-    model: Union[str, os.PathLike, None] = None,
+    model: str = "lite",
+    path: Union[str, os.PathLike, None] = None,
     run_logits: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> OrientPrediction:
     """How many quarter turns counter-clockwise (0..3) *picture* needs to stand upright.
 
     *picture* is a positive, as a Pillow image or a NumPy uint8 RGB array of shape `(H, W, 3)`. An EXIF orientation
-    is not read: the answer is for the pixels as they are. *model* is the path of the model file, by default where
-    `download_model` puts it. *run_logits* stands in for the model in tests.
+    is not read: the answer is for the pixels as they are. *model* is "lite" or "full", and *path* its file, by default
+    where `download_model` puts it. *run_logits* stands in for the model in tests.
     """
+    find_model(model)  # a wrong name is an error for a blank picture too
     pixels = np.asarray(picture.convert("RGB")) if isinstance(picture, Image.Image) else np.asarray(picture)
     if pixels.dtype != np.uint8 or pixels.ndim != 3 or pixels.shape[2] != 3:
         raise ValueError(f"The picture must be an (H, W, 3) uint8 array, not {pixels.shape} {pixels.dtype}")
@@ -65,7 +67,7 @@ def auto_orient(
 
     views = [np.ascontiguousarray((np.rot90(canvas, k=r) if r else canvas).transpose(2, 0, 1), dtype=np.float32) for r in range(4)]
     batch = np.stack(views, axis=0)
-    logits: Any = run_model(batch, model) if run_logits is None else run_logits(batch)
+    logits: Any = run_model(batch, model, path) if run_logits is None else run_logits(batch)
     return decide(*pool_views(np.asarray(logits, dtype=np.float32)))
 
 

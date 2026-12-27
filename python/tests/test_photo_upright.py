@@ -1,5 +1,6 @@
 """The package without its model, and with it when the file is there."""
 
+import dataclasses
 import hashlib
 import io
 import threading
@@ -10,11 +11,10 @@ import pytest
 from PIL import Image
 
 from photo_upright import (
-    MODEL_BYTES,
-    MODEL_SHA256,
-    MODEL_URL,
+    MODELS,
     OrientPrediction,
     _model,
+    _predict,
     auto_orient,
     default_model_path,
     download_model,
@@ -210,7 +210,43 @@ def test_smooth_roll_takes_any_iterable_and_one_turn_and_mirror_a_frame() -> Non
 
 def test_a_missing_model_names_the_way_to_get_it(tmp_path) -> None:
     with pytest.raises(FileNotFoundError, match="download_model"):
-        auto_orient(_sky_ground_positive(), model=tmp_path / "none.onnx")
+        auto_orient(_sky_ground_positive(), path=tmp_path / "none.onnx")
+
+
+@pytest.mark.parametrize("model", list(MODELS))
+def test_a_models_answers_are_read_at_its_temperature(monkeypatch, model: str) -> None:
+    """These answers are just too weak to pass the gates as the model gives them."""
+    views = np.array([[1.4, 0, 0, 0], [0, 0, 0, 1.4], [0, 0, 1.4, 0], [0, 1.4, 0, 0]], dtype=np.float32)
+    session = type("Session", (), {"run": lambda self, _names, _inputs: [views]})()
+    asked = []
+    monkeypatch.setattr(_model, "_session", lambda key: asked.append(key) or session)
+    batch = np.zeros((4, 6, IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
+    assert _model.run_model(batch, model).dtype == np.float32
+    np.testing.assert_allclose(_model.run_model(batch, model), views / {"lite": 0.8684, "full": 0.7260}[model], rtol=1e-6)
+
+    picture = _sky_ground_positive()
+    assert auto_orient(picture, run_logits=lambda _batch: views).unsure
+    read = auto_orient(picture, model=model)
+    assert not read.unsure and read.turns_ccw == 0
+    assert auto_orient(picture, model=model, path="elsewhere.onnx") == read
+    assert asked == [str(default_model_path(model))] * 3 + ["elsewhere.onnx"]
+
+
+def test_the_lite_model_is_the_default(tmp_path, monkeypatch, server) -> None:
+    assert default_model_path() == default_model_path("lite") != default_model_path("full")
+    download_model(path=tmp_path / "model.onnx")
+    assert server.asked == [MODELS["lite"].url]
+    asked = []
+    monkeypatch.setattr(_predict, "run_model", lambda _batch, *which: asked.append(which) or np.zeros((4, 4), np.float32))
+    auto_orient(_sky_ground_positive())
+    assert asked == [("lite", None)]
+
+
+def test_another_model_name_is_an_error() -> None:
+    flat = np.full((128, 128, 3), 120, dtype=np.uint8)  # blank, so no model would be asked
+    for ask in (default_model_path, download_model, lambda name: auto_orient(flat, model=name)):
+        with pytest.raises(ValueError, match="only 'lite' and 'full'"):
+            ask("medium")
 
 
 @pytest.fixture
@@ -223,18 +259,20 @@ def server(monkeypatch):
         return io.BytesIO(state.data)
 
     monkeypatch.setattr(_model.urllib.request, "urlopen", urlopen)
-    monkeypatch.setattr(_model, "MODEL_SHA256", hashlib.sha256(state.data).hexdigest())
+    checksum = hashlib.sha256(state.data).hexdigest()
+    monkeypatch.setattr(_model, "MODELS", {name: dataclasses.replace(m, sha256=checksum) for name, m in MODELS.items()})
     return state
 
 
-def test_the_download_is_checked_and_done_once(tmp_path, server) -> None:
+@pytest.mark.parametrize("model", list(MODELS))
+def test_the_download_is_checked_and_done_once(tmp_path, server, model: str) -> None:
     path = tmp_path / "deep" / "model.onnx"
-    seen: list[int] = []
-    assert download_model(path, lambda done, _total: seen.append(done)) == path
-    assert path.read_bytes() == server.data and seen[-1] == len(server.data)
+    seen: list[tuple[int, int]] = []
+    assert download_model(model, path=path, on_progress=lambda done, total: seen.append((done, total))) == path
+    assert path.read_bytes() == server.data and seen[-1] == (len(server.data), MODELS[model].bytes)
     assert [p.name for p in path.parent.iterdir()] == ["model.onnx"]
-    download_model(path)
-    assert server.asked == [MODEL_URL]
+    download_model(model, path=path)
+    assert server.asked == [MODELS[model].url]
 
 
 def test_downloads_at_the_same_time_do_not_disturb_each_other(tmp_path, server, monkeypatch) -> None:
@@ -247,7 +285,7 @@ def test_downloads_at_the_same_time_do_not_disturb_each_other(tmp_path, server, 
 
     monkeypatch.setattr(_model.urllib.request, "urlopen", slow_start)
     with ThreadPoolExecutor(4) as pool:
-        paths = list(pool.map(lambda _i: download_model(tmp_path / "model.onnx"), range(4)))
+        paths = list(pool.map(lambda _i: download_model(path=tmp_path / "model.onnx"), range(4)))
     assert {p.read_bytes() for p in paths} == {server.data}
     assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
@@ -264,7 +302,7 @@ def test_a_download_that_finishes_second_keeps_the_first_one(tmp_path, server, m
         raise PermissionError("in use")
 
     monkeypatch.setattr(_model.os, "replace", replace)
-    assert download_model(path) == path
+    assert download_model(path=path) == path
     assert len(refusals) == 3 and [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
 
@@ -275,36 +313,39 @@ def test_a_folder_that_refuses_the_model_is_an_error(tmp_path, server, monkeypat
     monkeypatch.setattr(_model.os, "replace", replace)
     monkeypatch.setattr(_model.time, "sleep", lambda _s: None)
     with pytest.raises(PermissionError, match="read only"):
-        download_model(tmp_path / "model.onnx")
+        download_model(path=tmp_path / "model.onnx")
     assert not list(tmp_path.iterdir())
 
 
 def test_a_damaged_download_leaves_nothing_behind(tmp_path, server) -> None:
     server.data = b"cut short"
     with pytest.raises(OSError, match="checksum"):
-        download_model(tmp_path / "model.onnx")
+        download_model(path=tmp_path / "model.onnx")
     assert not list(tmp_path.iterdir())
 
 
-needs_model = pytest.mark.skipif(not default_model_path().is_file(), reason="download_model() has not been run")
+each_model = pytest.mark.parametrize(
+    "model",
+    [pytest.param(m, marks=pytest.mark.skipif(not default_model_path(m).is_file(), reason=f"{m} is not downloaded")) for m in MODELS],
+)
 
 
-@needs_model
-def test_the_released_model_runs() -> None:
-    data = default_model_path().read_bytes()
-    assert len(data) == MODEL_BYTES and hashlib.sha256(data).hexdigest() == MODEL_SHA256
+@each_model
+def test_the_released_model_runs(model: str) -> None:
+    data = default_model_path(model).read_bytes()
+    assert len(data) == MODELS[model].bytes and hashlib.sha256(data).hexdigest() == MODELS[model].sha256
     # The mean of the training pictures: flat, so the model is not asked.
-    assert auto_orient(np.full((IMAGE_SIZE, IMAGE_SIZE, 3), 128, dtype=np.uint8)).unsure
-    pred = auto_orient(_sky_ground_positive())
+    assert auto_orient(np.full((IMAGE_SIZE, IMAGE_SIZE, 3), 128, dtype=np.uint8), model=model).unsure
+    pred = auto_orient(_sky_ground_positive(), model=model)
     assert pred.turns_ccw in (0, 1, 2, 3) and 0.0 <= pred.confidence <= 1.0
 
 
-@needs_model
-def test_several_threads_share_the_model() -> None:
+@each_model
+def test_several_threads_share_the_model(model: str) -> None:
     picture = _sky_ground_positive()
-    alone = auto_orient(picture)
+    alone = auto_orient(picture, model=model)
     got: list[OrientPrediction] = []
-    threads = [threading.Thread(target=lambda: got.append(auto_orient(picture))) for _ in range(6)]
+    threads = [threading.Thread(target=lambda: got.append(auto_orient(picture, model=model))) for _ in range(6)]
     for t in threads:
         t.start()
     for t in threads:
