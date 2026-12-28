@@ -42,6 +42,8 @@ import urllib.request
 import numpy as np
 from PIL import Image
 
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # ONNX Runtime sends usage data to Microsoft otherwise
+
 META_URL = "https://storage.googleapis.com/openimages/2018_04/{0}"
 META = {
     "train": "train/train-images-boxable-with-rotation.csv",

@@ -4,10 +4,10 @@ import os
 import platform
 import statistics
 import time
+from importlib.metadata import version
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import onnxruntime
 from PIL import Image
 
 from photo_upright import MODELS, auto_orient, download_model
@@ -28,7 +28,7 @@ def main() -> None:
     small = Image.fromarray(rng.integers(0, 256, (72, 108, 3), dtype=np.uint8))
     pictures = [small.resize(size, Image.Resampling.BICUBIC) for size in SIZES]
 
-    print(f"{platform.platform()}, {os.cpu_count()} cores, Python {platform.python_version()}, ONNX Runtime {onnxruntime.__version__}")
+    print(f"{platform.platform()}, {os.cpu_count()} cores, Python {platform.python_version()}, ONNX Runtime {version('onnxruntime')}")
     for model in MODELS:
         download_model(model)
         print(f"\nThe {model} model\nFirst photo, with loading the model: {seconds(pictures[0], model) * 1000:.0f} ms")

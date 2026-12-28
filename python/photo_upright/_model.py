@@ -126,6 +126,8 @@ def _session(key: str) -> Any:
         if key not in _sessions:
             if not os.path.isfile(key):
                 raise FileNotFoundError(f"The model is not at {key}. Call photo_upright.download_model() for it first, or pass its path.")
+            # Newer versions of ONNX Runtime send usage data to Microsoft unless this is set before they load.
+            os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
             import onnxruntime as ort
 
             options = ort.SessionOptions()

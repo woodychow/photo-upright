@@ -46,6 +46,8 @@ from photo_upright import _predict as inference
 from photo_upright._model import MODELS
 from orient_lettering import SCRIPTS, Lettering, plain_background
 
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # ONNX Runtime sends usage data to Microsoft otherwise
+
 
 BACKBONE_NAME = "efficientvit_b1.r288_in1k"
 DINO_TEACHER_NAME = "vit_small_patch14_dinov2.lvd142m"

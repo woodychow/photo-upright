@@ -3,6 +3,9 @@
 import dataclasses
 import hashlib
 import io
+import os
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -351,3 +354,15 @@ def test_several_threads_share_the_model(model: str) -> None:
     for t in threads:
         t.join()
     assert got == [alone] * 6
+
+
+def test_usage_reports_are_off_before_onnx_runtime_loads(tmp_path):
+    (tmp_path / "onnxruntime.py").write_text(
+        "import os\nprint(os.environ.get('ORT_DISABLE_TELEMETRY'))\nclass SessionOptions: pass\ndef InferenceSession(*args, **options): pass\n"
+    )
+    code = f"import sys; sys.path.insert(0, {str(tmp_path)!r}); from photo_upright import _model; _model._session({__file__!r})"
+    env = {name: value for name, value in os.environ.items() if name != "ORT_DISABLE_TELEMETRY"}
+
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+
+    assert done.stdout.strip() == "1"

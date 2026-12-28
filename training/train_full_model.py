@@ -44,6 +44,8 @@ from negpy.features.process.models import ProcessMode
 from photo_upright import _predict as inference
 from orient_lettering import SCRIPTS, Lettering, plain_background
 
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # ONNX Runtime sends usage data to Microsoft otherwise
+
 
 BACKBONE_NAME = "vit_small_patch14_dinov2.lvd142m"
 BACKBONE_SIZE = 224  # 16 x 16 patches of 14 pixels

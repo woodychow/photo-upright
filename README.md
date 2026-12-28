@@ -18,6 +18,8 @@ pip install photo-upright
 
 It needs only NumPy, Pillow and ONNX Runtime, and runs on the CPU in [a fraction of a second](#speed).
 
+Newer versions of ONNX Runtime send usage data to Microsoft. photo-upright turns that off by setting `ORT_DISABLE_TELEMETRY=1` before it loads ONNX Runtime. If your app loads ONNX Runtime first, set it there.
+
 ## Use
 
 ```python
