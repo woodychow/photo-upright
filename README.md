@@ -1,5 +1,7 @@
 # photo-upright
 
+[![PyPI](https://img.shields.io/pypi/v/photo-upright)](https://pypi.org/project/photo-upright/)
+
 Tells which way up a scanned film photo goes.
 
 ## Why it exists
