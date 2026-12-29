@@ -1,4 +1,4 @@
-"""Times auto_orient on this computer: `python python/benchmark.py`, or `python python/benchmark.py gpu` on a Mac.
+"""Times auto_orient on this computer: `python python/benchmark.py`, or on its GPU with `python python/benchmark.py gpu`.
 Opening the photo file is not counted."""
 
 import os
@@ -6,7 +6,7 @@ import platform
 import statistics
 import sys
 import time
-from importlib.metadata import version
+from importlib.metadata import packages_distributions, version
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -31,7 +31,8 @@ def main() -> None:
     small = Image.fromarray(rng.integers(0, 256, (72, 108, 3), dtype=np.uint8))
     pictures = [small.resize(size, Image.Resampling.BICUBIC) for size in SIZES]
 
-    print(f"{platform.platform()}, {os.cpu_count()} cores, Python {platform.python_version()}, ONNX Runtime {version('onnxruntime')}")
+    runtime = packages_distributions()["onnxruntime"][0]  # onnxruntime-gpu, for example
+    print(f"{platform.platform()}, {os.cpu_count()} cores, Python {platform.python_version()}, {runtime} {version(runtime)}")
     for model in MODELS:
         download_model(model)
         print(

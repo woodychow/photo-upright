@@ -223,7 +223,7 @@ def test_a_missing_model_names_the_way_to_get_it(tmp_path) -> None:
 def test_a_models_answers_are_read_at_its_temperature(monkeypatch, model: str) -> None:
     """These answers are just too weak to pass the gates as the model gives them."""
     views = np.array([[1.4, 0, 0, 0], [0, 0, 0, 1.4], [0, 0, 1.4, 0], [0, 1.4, 0, 0]], dtype=np.float32)
-    session = type("Session", (), {"run": lambda self, _names, _inputs: [views]})()
+    session = types.SimpleNamespace(run=lambda _names, _inputs: [views], get_providers=lambda: ["CPUExecutionProvider"])
     asked = []
     monkeypatch.setattr(_model, "_session", lambda file, device: asked.append((file, device)) or session)
     batch = np.zeros((4, 6, IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32)
@@ -265,8 +265,12 @@ def test_another_device_name_is_an_error() -> None:
 
 @pytest.fixture
 def fake_runtime(monkeypatch, tmp_path):
-    """An ONNX Runtime with Core ML. `made` holds what each session was made with, and `fail(folder)` may raise."""
-    state = types.SimpleNamespace(__version__="1.21.0", made=[], fail=lambda _folder: None)
+    """An ONNX Runtime with Core ML. `made` holds what each session was made with, and `fail(folder)` may raise. A GPU
+    that is not in `works` does not start, and the session goes on without it. `strict` counts the sessions that will
+    not do the same later."""
+    state = types.SimpleNamespace(__version__="1.21.0", made=[], fail=lambda _folder: None, works=list(_model._GPUS), strict=0)
+    state.run = lambda *_args: [np.zeros((4, 4), dtype=np.float32)]
+    state.load = lambda: None
     state.available = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
     state.get_available_providers = lambda: state.available
 
@@ -279,12 +283,19 @@ def fake_runtime(monkeypatch, tmp_path):
 
     def session(model, sess_options, providers):
         state.made.append((sess_options.fixed, providers))
-        if providers != ["CPUExecutionProvider"]:
+        names = [p if isinstance(p, str) else p[0] for p in providers]
+        if names[0] == "CoreMLExecutionProvider":
             assert isinstance(model, bytes)  # from a path, ONNX Runtime would convert it again in each new place
             folder = pathlib.Path(providers[0][1]["ModelCacheDirectory"])
             state.fail(folder)
             (folder / "converted").touch()
-        return object()
+        started = [name for name in names if name in [*state.works, "CPUExecutionProvider"]]
+        state.load()
+
+        def disable_fallback():
+            state.strict += 1
+
+        return types.SimpleNamespace(get_providers=lambda: started, run=lambda *args: state.run(*args), disable_fallback=disable_fallback)
 
     def start_again():
         monkeypatch.setattr(_model, "_sessions", {})
@@ -304,16 +315,104 @@ def _folders(runtime) -> list[pathlib.Path]:
     return [pathlib.Path(p[0][1]["ModelCacheDirectory"]) for _fixed, p in runtime.made if p != ["CPUExecutionProvider"]]
 
 
-needs_file_locks = pytest.mark.skipif(sys.platform == "win32", reason="the GPU is for Macs, and Windows has no fcntl")
+needs_file_locks = pytest.mark.skipif(sys.platform == "win32", reason="Core ML is for Macs, and Windows has no fcntl")
 
 
 @pytest.mark.parametrize("lacks", [{"available": ["CPUExecutionProvider"]}, {"__version__": "1.20.1"}])
 def test_the_gpu_is_an_error_where_it_cannot_work(fake_runtime, lacks: dict) -> None:
     vars(fake_runtime).update(lacks)
-    with pytest.raises(RuntimeError, match="needs a Mac and ONNX Runtime 1.21"):
+    with pytest.raises(RuntimeError, match="needs a Mac with ONNX Runtime 1.21 or newer, or a card"):
         _model._session(str(fake_runtime.file), "gpu")
     assert not fake_runtime.made and not _model._sessions
     _model._session(str(fake_runtime.file), "cpu")  # still works
+
+
+@pytest.mark.parametrize("gpu", ["CUDAExecutionProvider", "DmlExecutionProvider"])
+def test_other_gpus_need_no_converted_model(fake_runtime, gpu: str) -> None:
+    fake_runtime.available, fake_runtime.__version__ = [gpu, "CPUExecutionProvider"], "1.17.0"
+    _model._session(str(fake_runtime.file), "gpu")
+    assert fake_runtime.made == [({"batch": 4}, [(gpu, {}), "CPUExecutionProvider"])] and fake_runtime.strict == 1
+    assert not (fake_runtime.file.parent / ".cache").exists()
+
+
+@pytest.mark.parametrize(
+    "gpu, name",
+    [
+        pytest.param("CoreMLExecutionProvider", "Core ML", marks=needs_file_locks),
+        ("CUDAExecutionProvider", "CUDA"),
+        ("DmlExecutionProvider", "DirectML"),
+    ],
+)
+def test_a_gpu_that_does_not_start_is_an_error(fake_runtime, gpu: str, name: str) -> None:
+    """ONNX Runtime itself goes on with the CPU, which would look like a slow GPU."""
+    fake_runtime.available, fake_runtime.works = [gpu, "CPUExecutionProvider"], []
+    with pytest.raises(RuntimeError, match=f"^{name} cannot run the model .* could not start it .* Use device='cpu'"):
+        _model._session(str(fake_runtime.file), "gpu")
+    assert not _model._sessions and not list(fake_runtime.file.parent.glob("**/finished"))
+
+
+@pytest.mark.parametrize("gpu, at_once", [("CUDAExecutionProvider", 2), ("DmlExecutionProvider", 1)])
+def test_directml_gets_one_picture_at_a_time(fake_runtime, gpu: str, at_once: int) -> None:
+    fake_runtime.available = [gpu, "CPUExecutionProvider"]
+    both, running, most = threading.Barrier(2), [], []
+
+    def run(*_args):
+        running.append(1)
+        try:
+            both.wait(10 if at_once == 2 else 0.3)  # until the other picture runs too, if it can
+        except threading.BrokenBarrierError:
+            pass
+        most.append(len(running))
+        running.pop()
+        return [np.zeros((4, 4), dtype=np.float32)]
+
+    fake_runtime.run = run
+    with ThreadPoolExecutor(2) as pool:
+        for answer in [pool.submit(_model.run_model, np.zeros(1), "lite", fake_runtime.file, "gpu") for _ in range(2)]:
+            assert answer.result(timeout=10).shape == (4, 4)
+    assert max(most) == at_once
+
+
+def test_directml_loads_no_model_while_a_picture_runs(fake_runtime) -> None:
+    fake_runtime.available = ["DmlExecutionProvider", "CPUExecutionProvider"]
+    other = fake_runtime.file.with_name("other.onnx")
+    other.write_bytes(b"other")
+    _model._session(str(fake_runtime.file), "gpu")
+    running, loaded, during = threading.Event(), threading.Event(), []
+
+    def run(*_args):
+        running.set()
+        during.append(loaded.wait(0.3))
+        return [np.zeros((4, 4), dtype=np.float32)]
+
+    fake_runtime.run, fake_runtime.load = run, loaded.set
+    with ThreadPoolExecutor(2) as pool:
+        picture = pool.submit(_model.run_model, np.zeros(1), "lite", fake_runtime.file, "gpu")
+        assert running.wait(10)
+        pool.submit(_model._session, str(other), "gpu").result(timeout=10)
+        picture.result(timeout=10)
+    assert during == [False] and loaded.is_set()
+
+
+@pytest.mark.parametrize(
+    "gpu", [pytest.param("CoreMLExecutionProvider", marks=needs_file_locks), "CUDAExecutionProvider", "DmlExecutionProvider"]
+)
+def test_a_gpu_that_fails_later_is_a_runtime_error(fake_runtime, gpu: str) -> None:
+    """An app catches one kind of error to go back to the CPU, and ONNX Runtime's own are of other kinds."""
+    fake_runtime.available = [gpu, "CPUExecutionProvider"]
+
+    class Fail(Exception):
+        pass
+
+    def run(*_args):
+        raise Fail("cuDNN is unavailable")
+
+    fake_runtime.run = run
+    with pytest.raises(RuntimeError, match="^The GPU cannot run the model: cuDNN is unavailable. Use device='cpu'"):
+        _model.run_model(np.zeros(1), "lite", fake_runtime.file, "gpu")
+    with pytest.raises(Fail):
+        _model.run_model(np.zeros(1), "lite", fake_runtime.file, "cpu")
+    assert fake_runtime.strict == 1
 
 
 @needs_file_locks

@@ -52,8 +52,8 @@ def auto_orient(
 
     *picture* is a positive, as a Pillow image or a NumPy uint8 RGB array of shape `(H, W, 3)`. An EXIF orientation
     is not read: the answer is for the pixels as they are. *model* is "lite" or "full", and *path* its file, by default
-    where `download_model` puts it. *device* is "cpu", or "gpu" on a Mac, with the same answers. *run_logits* stands in
-    for the model in tests.
+    where `download_model` puts it. *device* is "cpu" or "gpu", which only Macs have been tested with. *run_logits*
+    stands in for the model in tests.
     """
     find_model(model)  # a wrong name is an error for a blank picture too
     check_device(device)

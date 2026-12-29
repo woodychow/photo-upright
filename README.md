@@ -66,19 +66,44 @@ answer = auto_orient(photo, model="full")
 
 An app can offer both. `MODELS["full"].bytes` is the size of the download, and `.url` and `.sha256` are there for an app that downloads the file itself.
 
-### On a Mac's GPU
+### On the GPU
 
-The model runs on the CPU unless you ask for the GPU, which works on Macs only:
+The model runs on the CPU unless you ask for the GPU:
 
 ```python
 answer = auto_orient(photo, model="full", device="gpu")
 ```
 
-The answers are the same, and [most photos are faster](#speed). It needs ONNX Runtime 1.21 or newer.
+| GPU | ONNX Runtime package | Tested |
+|---|---|---|
+| Mac | `onnxruntime` 1.21 or newer | Yes, with the same answers as on the CPU |
+| NVIDIA, on Windows or Linux | `onnxruntime-gpu`, with [CUDA and cuDNN](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) | No |
+| Any DirectX 12 card, on Windows (not on ARM) | `onnxruntime-directml` | No |
 
-* The very first photo has to convert the model, which takes about 1 to 4 seconds. Later starts of your app take less than a second. With older versions of ONNX Runtime, such as 1.23.2, your app's other Python threads wait meanwhile.
-* The converted model stays in `~/.cache/photo-upright/coreml`: 172 MB for the full model and 41 MB for the lite one. macOS keeps a copy of its own, 86 MB and 20 MB. You can delete the folder at any time, but macOS then adds another copy when the model is converted again. The next start on the GPU removes what has not been used for 30 days.
-* Where the GPU cannot be used, it raises a `RuntimeError`: on Windows and Linux, for example, or with less than 500 MB free on the disk. Use the CPU then.
+Where the GPU cannot be used, `auto_orient` raises a `RuntimeError`. Use the CPU then.
+
+The last two should work. If you try one, please [say how it went](https://github.com/woodychow/photo-upright/issues). Their packages take the place of `onnxruntime`. For an NVIDIA card, for example:
+
+```bash
+pip uninstall -y onnxruntime onnxruntime-gpu
+pip install onnxruntime-gpu
+```
+
+* Do this after installing photo-upright, and again after each update of it, because pip then brings `onnxruntime` back.
+* If CUDA itself comes from pip or PyTorch, call `onnxruntime.preload_dlls()` before the first photo.
+
+A Mac converts the model first and keeps the result:
+
+| On a Mac | Lite | Full |
+|---|---|---|
+| First photo ever | 1 to 4 s | 1 to 4 s |
+| First photo after each start of your app | under 1 s | under 1 s |
+| Converted model, in `~/.cache/photo-upright/coreml` | 41 MB | 172 MB |
+| Copy that macOS makes of it | 20 MB | 86 MB |
+
+* The conversion needs 500 MB free on the disk.
+* A model that has not been used for 30 days is removed at the next start on the GPU. If you delete the folder yourself, macOS keeps its old copy and adds another one next time.
+* With older versions of ONNX Runtime, such as 1.23.2, your app's other Python threads wait during the conversion.
 
 ### A roll of film
 
@@ -109,20 +134,28 @@ The models never saw these photos in training. Every web photo that came out wro
 
 ## Speed
 
-On an Apple M4 Pro with 12 cores, on the CPU, without opening the file:
+One photo on an Apple M4 Pro with 12 cores and ONNX Runtime 1.32.0, without opening the file:
 
-| Photo | Lite | Full | Full, older ONNX Runtime |
-|---|---|---|---|
-| 1024 × 683 | 0.07 s | 0.08 s | 0.31 s |
-| 12 megapixels | 0.12 s | 0.13 s | 0.37 s |
-| 24 megapixels | 0.18 s | 0.18 s | 0.44 s |
-| 60 megapixels | 0.35 s | 0.34 s | 0.66 s |
+| Photo | Lite, CPU | Lite, GPU | Full, CPU | Full, GPU |
+|---|---|---|---|---|
+| 1024 × 683 | 0.07 s | 0.02 s | 0.08 s | 0.03 s |
+| 12 megapixels | 0.12 s | 0.08 s | 0.13 s | 0.10 s |
+| 24 megapixels | 0.18 s | 0.15 s | 0.18 s | 0.17 s |
+| 60 megapixels | 0.35 s | 0.35 s | 0.34 s | 0.37 s |
+| 1024 × 683, four at a time | 35 a second | 140 a second | 28 a second | 35 to 50 a second |
 
-The first two columns are with ONNX Runtime 1.32.0, the last one with 1.23.2. The full model is this fast only because the newer version uses the matrix unit (SME) of the M4. On a processor without one, expect it to take about four times as long as the lite model.
+* The GPU saves about 0.05 s a photo, whatever its size. The rest is mostly shrinking large photos, which stays on the CPU.
+* Each photo uses two CPU threads.
+* The GPU times were taken while the Mac was busy, so they are on the high side. Other GPUs have not been timed.
 
-A model takes the same time for every photo; the rest is shrinking the large ones. Each photo uses two threads. Four small ones side by side reach about 35 photos a second with the lite model and about 28 with the full one.
+An older ONNX Runtime can be slower:
 
-On the GPU of the same Mac, the smallest photo takes 0.02 s with the lite model and 0.03 s with the full one. With the older ONNX Runtime the full model is as fast, but the lite one no faster than on the CPU. Four side by side reach about 140 photos a second with the lite model (with 1.32.0) and 35 to 50 with the full one. Large photos gain little, because shrinking them stays on the CPU.
+| 1024 × 683 | Lite, CPU | Lite, GPU | Full, CPU | Full, GPU |
+|---|---|---|---|---|
+| 1.32.0 | 0.07 s | 0.02 s | 0.08 s | 0.03 s |
+| 1.23.2 | 0.07 s | 0.07 s | 0.31 s | 0.03 s |
+
+On the CPU, the full model is this fast only because 1.32.0 uses the matrix unit (SME) of the M4. On a processor without one, expect about four times the time of the lite model.
 
 These are medians from [`benchmark.py`](https://github.com/woodychow/photo-upright/blob/main/python/benchmark.py). To time your own computer, run this in a copy of the repository:
 
@@ -130,7 +163,7 @@ These are medians from [`benchmark.py`](https://github.com/woodychow/photo-uprig
 uv run --no-project --python 3.13 --with . python python/benchmark.py
 ```
 
-Add `gpu` at the end for the GPU of a Mac.
+Add `gpu` at the end for the GPU of a Mac. For other GPUs, run `python python/benchmark.py gpu` where you installed photo-upright.
 
 ## Licence
 
