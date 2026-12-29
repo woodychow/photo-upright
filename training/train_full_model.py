@@ -412,6 +412,7 @@ def _export_fp16_fused_onnx(model_cpu: object, out_path: pathlib.Path) -> None:
     import onnxruntime as ort
     import torch
     from onnx import TensorProto, helper, numpy_helper
+    from transpose_weights import transpose_weights
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw_path = out_path.with_suffix(".raw.onnx")
@@ -434,6 +435,7 @@ def _export_fp16_fused_onnx(model_cpu: object, out_path: pathlib.Path) -> None:
         ort.InferenceSession(str(raw_path), sess_options=so, providers=["CPUExecutionProvider"])
 
         model = onnx.load(str(fused_path))
+        transpose_weights(model)
         graph = model.graph
         consumers: dict[str, list[onnx.NodeProto]] = {}
         for node in graph.node:

@@ -1,6 +1,6 @@
 # Training
 
-Training code for the two models of [photo-upright](../README.md). The models themselves are in their releases, [lite](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha) and [full](https://github.com/woodychow/photo-upright/releases/tag/model-full-v0.1.0-alpha), with the author and licence of each training photo. A model predicts how many 90° counter-clockwise turns $u \in \{0, 1, 2, 3\}$ a cropped positive image needs in its current display geometry to stand upright.
+Training code for the two models of [photo-upright](../README.md). The models themselves are in their releases, [lite](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha) and [full](https://github.com/woodychow/photo-upright/releases/tag/model-full-v0.1.1-alpha), with the author and licence of each training photo. A model predicts how many 90° counter-clockwise turns $u \in \{0, 1, 2, 3\}$ a cropped positive image needs in its current display geometry to stand upright.
 
 `prepare_orient_corpus.py` collects the photos, `train_orient_model.py` trains, calibrates and exports the lite model, and `train_full_model.py` does the same for the full one. This page describes the lite model, and [the full model](#the-full-model) has its own section. The training images and the teacher weights are not included.
 
@@ -172,6 +172,8 @@ uv run --with torch --with timm --with onnx --with onnxscript \
 ```
 
 It took about 4 hours on an M4 Pro.
+
+The export stores the weights of the linear layers transposed (`transpose_weights.py`), so that the model starts quickly on a Mac's GPU. The released `v0.1.1-alpha` is `v0.1.0-alpha` put through that script.
 
 ---
 

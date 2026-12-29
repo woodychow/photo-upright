@@ -66,6 +66,20 @@ answer = auto_orient(photo, model="full")
 
 An app can offer both. `MODELS["full"].bytes` is the size of the download, and `.url` and `.sha256` are there for an app that downloads the file itself.
 
+### On a Mac's GPU
+
+The model runs on the CPU unless you ask for the GPU, which works on Macs only:
+
+```python
+answer = auto_orient(photo, model="full", device="gpu")
+```
+
+The answers are the same, and [most photos are faster](#speed). It needs ONNX Runtime 1.21 or newer.
+
+* The very first photo has to convert the model, which takes about 1 to 4 seconds. Later starts of your app take less than a second. With older versions of ONNX Runtime, such as 1.23.2, your app's other Python threads wait meanwhile.
+* The converted model stays in `~/.cache/photo-upright/coreml`: 172 MB for the full model and 41 MB for the lite one. macOS keeps a copy of its own, 86 MB and 20 MB. You can delete the folder at any time, but macOS then adds another copy when the model is converted again. The next start on the GPU removes what has not been used for 30 days.
+* Where the GPU cannot be used, it raises a `RuntimeError`: on Windows and Linux, for example, or with less than 500 MB free on the disk. Use the CPU then.
+
 ### A roll of film
 
 Strips of film often go into a scanner upside down. `smooth_roll` uses the neighbors of each frame to settle the ones that are nearly sure:
@@ -108,16 +122,20 @@ The first two columns are with ONNX Runtime 1.32.0, the last one with 1.23.2. Th
 
 A model takes the same time for every photo; the rest is shrinking the large ones. Each photo uses two threads. Four small ones side by side reach about 35 photos a second with the lite model and about 28 with the full one.
 
+On the GPU of the same Mac, the smallest photo takes 0.02 s with the lite model and 0.03 s with the full one. With the older ONNX Runtime the full model is as fast, but the lite one no faster than on the CPU. Four side by side reach about 140 photos a second with the lite model (with 1.32.0) and 35 to 50 with the full one. Large photos gain little, because shrinking them stays on the CPU.
+
 These are medians from [`benchmark.py`](https://github.com/woodychow/photo-upright/blob/main/python/benchmark.py). To time your own computer, run this in a copy of the repository:
 
 ```bash
 uv run --no-project --python 3.13 --with . python python/benchmark.py
 ```
 
+Add `gpu` at the end for the GPU of a Mac.
+
 ## Licence
 
 The code and the models are under the [Apache License 2.0](https://github.com/woodychow/photo-upright/blob/main/LICENSE).
 
-The models were trained on photos from Open Images, Wikimedia Commons, CORD and Poly Haven. Their licences (CC BY, CC0, public domain) all allow commercial use. The releases of the [lite](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha) and the [full](https://github.com/woodychow/photo-upright/releases/tag/model-full-v0.1.0-alpha) model list the author, page and licence of each photo. The lite model starts from EfficientViT-B1 and the full one from DINOv2-small (both Apache 2.0). DINOv2, for the lite model, and deep-image-orientation-detection (MIT) were used in training only.
+The models were trained on photos from Open Images, Wikimedia Commons, CORD and Poly Haven. Their licences (CC BY, CC0, public domain) all allow commercial use. The releases of the [lite](https://github.com/woodychow/photo-upright/releases/tag/model-v0.1.0-alpha) and the [full](https://github.com/woodychow/photo-upright/releases/tag/model-full-v0.1.1-alpha) model list the author, page and licence of each photo. The lite model starts from EfficientViT-B1 and the full one from DINOv2-small (both Apache 2.0). DINOv2, for the lite model, and deep-image-orientation-detection (MIT) were used in training only.
 
 [`training`](https://github.com/woodychow/photo-upright/tree/main/training) has the training code and describes the models.
