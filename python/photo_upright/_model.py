@@ -9,9 +9,10 @@ import threading
 import time
 import urllib.request
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, ContextManager, Optional, Sequence, Union
 
 import numpy as np
 
@@ -51,6 +52,8 @@ MODELS = {
 }
 
 DEVICES = ("cpu", "gpu")
+# The ways to a GPU, by ONNX Runtime's name for them. Only Core ML has been tried on a real one.
+_GPUS = {"CoreMLExecutionProvider": "Core ML", "CUDAExecutionProvider": "CUDA", "DmlExecutionProvider": "DirectML"}
 
 _CHUNK = 1 << 18
 _TIMEOUT_S = 30
@@ -61,6 +64,7 @@ _CONVERT_WAIT_S = 60.0
 
 _sessions: dict[tuple[str, str], Any] = {}
 _sessions_locks = {device: threading.Lock() for device in DEVICES}  # no picture on the CPU waits for the GPU
+_directml_lock = threading.Lock()
 
 
 def find_model(name: str) -> Model:
@@ -129,7 +133,20 @@ def run_model(batch: np.ndarray, model: str = "lite", path: Union[str, os.PathLi
     """`(4, 4)` logits for a `(4, 6, 288, 288)` batch, at the model's temperature. Safe to call from several threads."""
     temperature = find_model(model).temperature
     session = _session(os.fspath(path) if path is not None else str(default_model_path(model)), device)
-    return np.asarray(session.run(None, {"pixel_values": batch})[0], dtype=np.float32) / temperature
+    if device == "cpu":
+        logits = session.run(None, {"pixel_values": batch})[0]
+    else:
+        try:
+            with _directml_turn(session.get_providers()):
+                logits = session.run(None, {"pixel_values": batch})[0]
+        except Exception as error:  # ONNX Runtime has classes of its own, and none is a RuntimeError
+            raise RuntimeError(f"The GPU cannot run the model: {error}. Use device='cpu'.") from error
+    return np.asarray(logits, dtype=np.float32) / temperature
+
+
+def _directml_turn(providers: Sequence[str]) -> ContextManager[Any]:
+    """DirectML can only do one thing at a time, loading a model or running one, and ONNX Runtime does not see to that."""
+    return _directml_lock if "DmlExecutionProvider" in providers else nullcontext()
 
 
 def _session(path: str, device: str = "cpu") -> Any:
@@ -154,36 +171,57 @@ def _session(path: str, device: str = "cpu") -> Any:
 
 
 def _gpu_session(ort: Any, path: str, options: Any) -> Any:
-    """A session on a Mac's GPU, through Core ML. Core ML converts the model, and macOS caches the result by its folder.
-    So each model has one fixed folder. In a new one, each start of an app would add another 86 MB for the full model."""
-    # Older versions ignore the settings below without a word.
-    if "CoreMLExecutionProvider" not in ort.get_available_providers() or tuple(map(int, ort.__version__.split(".")[:2])) < (1, 21):
-        raise RuntimeError("device='gpu' needs a Mac and ONNX Runtime 1.21 or newer. Use device='cpu'.")
-    import fcntl
-
+    """A session on the first kind of GPU that this build of ONNX Runtime has."""
+    gpu = next((name for name in _GPUS if name in ort.get_available_providers()), None)
+    # Before 1.21, ONNX Runtime ignores the settings for Core ML without a word.
+    if gpu is None or (gpu == "CoreMLExecutionProvider" and tuple(map(int, ort.__version__.split(".")[:2])) < (1, 21)):
+        raise RuntimeError(
+            "device='gpu' needs a Mac with ONNX Runtime 1.21 or newer, or a card that the installed onnxruntime-gpu or "
+            "onnxruntime-directml can use. Use device='cpu'."
+        )
     # Core ML refuses a model that takes any number of views.
     options.add_free_dimension_override_by_name("batch", 4)
     options.log_severity_level = 3  # errors only: it warns at each start that a few steps stay on the CPU
     try:
-        cache = Path.home() / ".cache" / "photo-upright" / "coreml"
-        cache.mkdir(parents=True, exist_ok=True)
-        # Core ML ends the whole process when the disk is full.
-        if shutil.disk_usage(cache).free < _CONVERT_BYTES:
-            raise OSError(f"less than {_CONVERT_BYTES // 1_000_000} MB are free on the disk")
-        # Named by what is in the file, since an app may unpack it to a new place at each start. ONNX Runtime uses the
-        # path in its own names, so it gets the bytes.
-        model = Path(path).read_bytes()
-        folder = cache / f"{hashlib.sha256(model).hexdigest()[:24]}-{ort.__version__}"
-        folder.mkdir(exist_ok=True)
-        with open(folder / "lock", "w") as lock:
-            _wait_for(lock)
-            try:
-                _remove_unused(cache)
-                return _converted_session(ort, model, options, folder)
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)  # closing is not enough if the process has forked meanwhile
+        if gpu == "CoreMLExecutionProvider":
+            return _core_ml_session(ort, path, options)
+        with _directml_turn([gpu]):
+            return _started_session(ort, path, options, gpu, {})
     except Exception as error:
-        raise RuntimeError(f"Core ML cannot run the model at {path}: {error}. Use device='cpu'.") from error
+        raise RuntimeError(f"{_GPUS[gpu]} cannot run the model at {path}: {error}. Use device='cpu'.") from error
+
+
+def _started_session(ort: Any, model: Union[str, bytes], options: Any, gpu: str, settings: dict[str, str]) -> Any:
+    session = ort.InferenceSession(model, sess_options=options, providers=[(gpu, settings), "CPUExecutionProvider"])
+    # Without the right driver, for example, ONNX Runtime prints the reason and goes on with the CPU alone.
+    if gpu not in session.get_providers():
+        raise OSError("ONNX Runtime could not start it and has printed the reason")
+    session.disable_fallback()  # or it would do the same in the middle of a picture
+    return session
+
+
+def _core_ml_session(ort: Any, path: str, options: Any) -> Any:
+    """Core ML converts the model, and macOS caches the result by its folder. So each model has one fixed folder. In a
+    new one, each start of an app would add another 86 MB for the full model."""
+    import fcntl
+
+    cache = Path.home() / ".cache" / "photo-upright" / "coreml"
+    cache.mkdir(parents=True, exist_ok=True)
+    # Core ML ends the whole process when the disk is full.
+    if shutil.disk_usage(cache).free < _CONVERT_BYTES:
+        raise OSError(f"less than {_CONVERT_BYTES // 1_000_000} MB are free on the disk")
+    # Named by what is in the file, since an app may unpack it to a new place at each start. ONNX Runtime uses the
+    # path in its own names, so it gets the bytes.
+    model = Path(path).read_bytes()
+    folder = cache / f"{hashlib.sha256(model).hexdigest()[:24]}-{ort.__version__}"
+    folder.mkdir(exist_ok=True)
+    with open(folder / "lock", "w") as lock:
+        _wait_for(lock)
+        try:
+            _remove_unused(cache)
+            return _converted_session(ort, model, options, folder)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)  # closing is not enough if the process has forked meanwhile
 
 
 def _converted_session(ort: Any, model: bytes, options: Any, folder: Path) -> Any:
@@ -196,9 +234,7 @@ def _converted_session(ort: Any, model: bytes, options: Any, folder: Path) -> An
             shutil.rmtree(converted, ignore_errors=True)
             converted.mkdir(parents=True)
         try:
-            session = ort.InferenceSession(
-                model, sess_options=options, providers=[("CoreMLExecutionProvider", settings), "CPUExecutionProvider"]
-            )
+            session = _started_session(ort, model, options, "CoreMLExecutionProvider", settings)
             finished.touch()
             return session
         except Exception:
